@@ -26,6 +26,10 @@ func configureProcessTree(cmd *exec.Cmd) {
 	cmd.WaitDelay = processStopGrace * 2
 }
 
+func terminationSignals() []os.Signal {
+	return []os.Signal{os.Interrupt}
+}
+
 func terminateProcessTree(cmd *exec.Cmd) {
 	if cmd == nil || cmd.Process == nil || cmd.Process.Pid <= 0 {
 		return

@@ -3,6 +3,7 @@
 package main
 
 import (
+	"os"
 	"os/exec"
 	"time"
 )
@@ -13,6 +14,10 @@ func configureProcessTree(cmd *exec.Cmd) {
 		return nil
 	}
 	cmd.WaitDelay = 500 * time.Millisecond
+}
+
+func terminationSignals() []os.Signal {
+	return []os.Signal{os.Interrupt}
 }
 
 func terminateProcessTree(cmd *exec.Cmd) {

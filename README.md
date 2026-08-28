@@ -24,7 +24,7 @@ Example request on stdin:
 
 `permission_mode` defaults to rejecting nested ACP tool permissions. `allow_once` selects only an ACP option explicitly marked `allow_once`; it never grants a remembered permission. Fleet's own device permit/confirmation still applies before the plugin action starts.
 
-ACP stdio is newline-delimited JSON-RPC. Version 0.1.1 rejects inbound or outbound frames larger than 1 MiB, rejects one-shot Fleet requests or configuration files larger than 1 MiB, and fails the delegate action once collected ACP output exceeds 512 KiB or 4096 updates. Limits are hard errors rather than silent truncation. Cancellation terminates the ACP process tree (a process group on Unix and `taskkill /T` from the fixed System32 path on Windows), so a delegated agent cannot leave child tools running after Fleet returns.
+ACP stdio is newline-delimited JSON-RPC. Version 0.1.2 rejects inbound or outbound frames larger than 1 MiB, rejects one-shot Fleet requests or configuration files larger than 1 MiB, and fails the delegate action once collected ACP output exceeds 512 KiB or 4096 updates. Limits are hard errors rather than silent truncation. Cancellation propagates SIGINT/SIGTERM into the delegate context before terminating the ACP process tree (a process group on Unix and `taskkill /T` from the fixed System32 path on Windows), so nested ACP tools cannot survive Fleet shutdown. Stderr is drained continuously while only the first 64 KiB is retained for diagnostics.
 
 ## Standalone
 

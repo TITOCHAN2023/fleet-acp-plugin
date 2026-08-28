@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -18,7 +19,7 @@ import (
 )
 
 const (
-	version           = "0.1.1"
+	version           = "0.1.2"
 	maxOneShotBytes   = 1 << 20
 	maxConfigBytes    = 1 << 20
 	maxACPFrameBytes  = 1 << 20
@@ -84,6 +85,12 @@ type acpRun struct {
 }
 
 func main() {
+	ctx, stop := signal.NotifyContext(context.Background(), terminationSignals()...)
+	defer stop()
+	runMain(ctx)
+}
+
+func runMain(ctx context.Context) {
 	if len(os.Args) > 1 {
 		switch os.Args[1] {
 		case "version", "--version", "-v":
@@ -99,7 +106,7 @@ func main() {
 		write(response{OK: false, Error: "invalid request: " + err.Error()})
 		return
 	}
-	result, err := dispatch(req)
+	result, err := dispatch(ctx, req)
 	if err != nil {
 		write(response{OK: false, Error: err.Error()})
 		return
@@ -149,7 +156,7 @@ func decodeJSON(raw []byte, dst any) error {
 	return nil
 }
 
-func dispatch(req request) (any, error) {
+func dispatch(ctx context.Context, req request) (any, error) {
 	switch req.Action {
 	case "configure":
 		var in configureInput
@@ -168,7 +175,7 @@ func dispatch(req request) (any, error) {
 		if err := json.Unmarshal(req.Input, &in); err != nil {
 			return nil, err
 		}
-		return delegate(in)
+		return delegate(ctx, in)
 	default:
 		return nil, fmt.Errorf("unknown action %q", req.Action)
 	}
@@ -194,7 +201,7 @@ func configure(in configureInput) (any, error) {
 	return map[string]any{"profile": name, "command": in.Command, "args": in.Args}, nil
 }
 
-func delegate(in delegateInput) (any, error) {
+func delegate(parent context.Context, in delegateInput) (any, error) {
 	name, err := cleanName(in.Profile)
 	if err != nil {
 		return nil, err
@@ -225,7 +232,7 @@ func delegate(in delegateInput) (any, error) {
 	if timeout > 3600 {
 		timeout = 3600
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(timeout)*time.Second)
+	ctx, cancel := context.WithTimeout(parent, time.Duration(timeout)*time.Second)
 	defer cancel()
 	return runACP(ctx, p, in)
 }
@@ -253,14 +260,22 @@ func runACP(ctx context.Context, p profile, in delegateInput) (map[string]any, e
 	var stderrText strings.Builder
 	var stderrMu sync.Mutex
 	go func() {
-		s := bufio.NewScanner(io.LimitReader(stderr, 256<<10))
-		for s.Scan() {
-			stderrMu.Lock()
-			if stderrText.Len() < 64<<10 {
-				stderrText.WriteString(s.Text())
-				stderrText.WriteByte('\n')
+		buffer := make([]byte, 32<<10)
+		for {
+			n, readErr := stderr.Read(buffer)
+			if n > 0 {
+				stderrMu.Lock()
+				if remaining := (64 << 10) - stderrText.Len(); remaining > 0 {
+					if n < remaining {
+						remaining = n
+					}
+					stderrText.Write(buffer[:remaining])
+				}
+				stderrMu.Unlock()
 			}
-			stderrMu.Unlock()
+			if readErr != nil {
+				return
+			}
 		}
 	}()
 

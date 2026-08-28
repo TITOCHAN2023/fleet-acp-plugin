@@ -2,7 +2,7 @@
   "schema_version": 1,
   "id": "fleet.acp",
   "name": "Fleet ACP",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "runtime": "task",
   "actions": ["configure", "profiles", "delegate"],
   "action_specs": {
