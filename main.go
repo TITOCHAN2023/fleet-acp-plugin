@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -16,7 +17,14 @@ import (
 	"time"
 )
 
-const version = "0.1.0"
+const (
+	version           = "0.1.1"
+	maxOneShotBytes   = 1 << 20
+	maxConfigBytes    = 1 << 20
+	maxACPFrameBytes  = 1 << 20
+	maxACPOutputBytes = 512 << 10
+	maxACPUpdates     = 4096
+)
 
 type request struct {
 	Action string          `json:"action"`
@@ -68,8 +76,8 @@ type rpcError struct {
 }
 
 type acpRun struct {
-	enc     *json.Encoder
-	dec     *json.Decoder
+	writer  io.Writer
+	reader  *bufio.Reader
 	updates []json.RawMessage
 	text    strings.Builder
 	bytes   int
@@ -82,15 +90,12 @@ func main() {
 			fmt.Println(version)
 			return
 		case "manifest":
-			write(response{OK: true, Result: map[string]any{
-				"id": "fleet.acp", "name": "Fleet ACP", "version": version,
-				"actions": []string{"configure", "profiles", "delegate"},
-			}})
+			write(response{OK: true, Result: pluginManifest()})
 			return
 		}
 	}
 	var req request
-	if err := json.NewDecoder(io.LimitReader(os.Stdin, 1<<20)).Decode(&req); err != nil {
+	if err := decodeOneShot(os.Stdin, &req); err != nil {
 		write(response{OK: false, Error: "invalid request: " + err.Error()})
 		return
 	}
@@ -100,6 +105,48 @@ func main() {
 		return
 	}
 	write(response{OK: true, Result: result})
+}
+
+func pluginManifest() map[string]any {
+	return map[string]any{
+		"schema_version": 1,
+		"id":             "fleet.acp",
+		"name":           "Fleet ACP",
+		"version":        version,
+		"runtime":        "task",
+		"actions":        []string{"configure", "profiles", "delegate"},
+		"action_specs": map[string]any{
+			"configure": map[string]string{"runtime": "task"},
+			"profiles":  map[string]string{"runtime": "task"},
+			"delegate":  map[string]string{"runtime": "task"},
+		},
+	}
+}
+
+func decodeOneShot(reader io.Reader, dst any) error {
+	raw, err := io.ReadAll(io.LimitReader(reader, maxOneShotBytes+1))
+	if err != nil {
+		return err
+	}
+	if len(raw) > maxOneShotBytes {
+		return fmt.Errorf("request exceeds %d bytes", maxOneShotBytes)
+	}
+	return decodeJSON(raw, dst)
+}
+
+func decodeJSON(raw []byte, dst any) error {
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	if err := decoder.Decode(dst); err != nil {
+		return err
+	}
+	var extra any
+	if err := decoder.Decode(&extra); !errors.Is(err, io.EOF) {
+		if err == nil {
+			return errors.New("multiple JSON values")
+		}
+		return err
+	}
+	return nil
 }
 
 func dispatch(req request) (any, error) {
@@ -185,6 +232,7 @@ func delegate(in delegateInput) (any, error) {
 
 func runACP(ctx context.Context, p profile, in delegateInput) (map[string]any, error) {
 	cmd := exec.CommandContext(ctx, p.Command, p.Args...)
+	configureProcessTree(cmd)
 	cmd.Dir = in.CWD
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -216,7 +264,7 @@ func runACP(ctx context.Context, p profile, in delegateInput) (map[string]any, e
 		}
 	}()
 
-	r := &acpRun{enc: json.NewEncoder(stdin), dec: json.NewDecoder(stdout)}
+	r := &acpRun{writer: stdin, reader: bufio.NewReaderSize(stdout, maxACPFrameBytes+1)}
 	initParams := map[string]any{
 		"protocolVersion": 1,
 		"clientCapabilities": map[string]any{
@@ -271,7 +319,7 @@ func runACP(ctx context.Context, p profile, in delegateInput) (map[string]any, e
 }
 
 func (r *acpRun) call(ctx context.Context, id int, method string, params any, out any, permissionMode string) error {
-	if err := r.enc.Encode(map[string]any{"jsonrpc": "2.0", "id": id, "method": method, "params": params}); err != nil {
+	if err := r.writeRPC(map[string]any{"jsonrpc": "2.0", "id": id, "method": method, "params": params}); err != nil {
 		return err
 	}
 	want := fmt.Sprintf("%d", id)
@@ -280,11 +328,13 @@ func (r *acpRun) call(ctx context.Context, id int, method string, params any, ou
 			return err
 		}
 		var msg rpcMessage
-		if err := r.dec.Decode(&msg); err != nil {
+		if err := r.readRPC(&msg); err != nil {
 			return fmt.Errorf("ACP transport closed: %w", err)
 		}
 		if msg.Method == "session/update" {
-			r.captureUpdate(msg.Params)
+			if err := r.captureUpdate(msg.Params); err != nil {
+				return err
+			}
 			continue
 		}
 		if msg.Method == "session/request_permission" && len(msg.ID) > 0 {
@@ -294,7 +344,9 @@ func (r *acpRun) call(ctx context.Context, id int, method string, params any, ou
 			continue
 		}
 		if msg.Method != "" && len(msg.ID) > 0 {
-			_ = r.enc.Encode(map[string]any{"jsonrpc": "2.0", "id": json.RawMessage(msg.ID), "error": map[string]any{"code": -32601, "message": "method not supported by Fleet ACP client"}})
+			if err := r.writeRPC(map[string]any{"jsonrpc": "2.0", "id": json.RawMessage(msg.ID), "error": map[string]any{"code": -32601, "message": "method not supported by Fleet ACP client"}}); err != nil {
+				return err
+			}
 			continue
 		}
 		if string(msg.ID) != want {
@@ -313,22 +365,64 @@ func (r *acpRun) call(ctx context.Context, id int, method string, params any, ou
 	}
 }
 
-func (r *acpRun) captureUpdate(raw json.RawMessage) {
-	if r.bytes >= 512<<10 {
-		return
+func (r *acpRun) writeRPC(value any) error {
+	encoded, err := json.Marshal(value)
+	if err != nil {
+		return err
 	}
-	copyRaw := append(json.RawMessage(nil), raw...)
-	r.updates = append(r.updates, copyRaw)
-	r.bytes += len(copyRaw)
+	if len(encoded) > maxACPFrameBytes {
+		return fmt.Errorf("ACP frame exceeds %d bytes", maxACPFrameBytes)
+	}
+	encoded = append(encoded, '\n')
+	written, err := r.writer.Write(encoded)
+	if err == nil && written != len(encoded) {
+		return io.ErrShortWrite
+	}
+	return err
+}
+
+func (r *acpRun) readRPC(dst any) error {
+	line, err := r.reader.ReadSlice('\n')
+	if errors.Is(err, bufio.ErrBufferFull) {
+		return fmt.Errorf("ACP frame exceeds %d bytes", maxACPFrameBytes)
+	}
+	if err != nil && !errors.Is(err, io.EOF) {
+		return err
+	}
+	line = bytes.TrimSuffix(line, []byte{'\n'})
+	line = bytes.TrimSuffix(line, []byte{'\r'})
+	if len(line) == 0 {
+		if errors.Is(err, io.EOF) {
+			return io.EOF
+		}
+		return errors.New("empty ACP frame")
+	}
+	if len(line) > maxACPFrameBytes {
+		return fmt.Errorf("ACP frame exceeds %d bytes", maxACPFrameBytes)
+	}
+	return decodeJSON(line, dst)
+}
+
+func (r *acpRun) captureUpdate(raw json.RawMessage) error {
 	var p struct {
 		Update struct {
 			SessionUpdate string                      `json:"sessionUpdate"`
 			Content       struct{ Type, Text string } `json:"content"`
 		} `json:"update"`
 	}
+	text := ""
 	if json.Unmarshal(raw, &p) == nil && p.Update.SessionUpdate == "agent_message_chunk" && p.Update.Content.Type == "text" {
-		r.text.WriteString(p.Update.Content.Text)
+		text = p.Update.Content.Text
 	}
+	additional := len(raw) + len(text)
+	if len(r.updates) >= maxACPUpdates || additional > maxACPOutputBytes-r.bytes {
+		return fmt.Errorf("ACP output exceeds %d bytes or %d updates", maxACPOutputBytes, maxACPUpdates)
+	}
+	copyRaw := append(json.RawMessage(nil), raw...)
+	r.updates = append(r.updates, copyRaw)
+	r.text.WriteString(text)
+	r.bytes += additional
+	return nil
 }
 
 func (r *acpRun) replyPermission(msg rpcMessage, mode string) error {
@@ -353,7 +447,7 @@ func (r *acpRun) replyPermission(msg rpcMessage, mode string) error {
 	if selected != "" {
 		outcome = map[string]any{"outcome": "selected", "optionId": selected}
 	}
-	return r.enc.Encode(map[string]any{"jsonrpc": "2.0", "id": json.RawMessage(msg.ID), "result": map[string]any{"outcome": outcome}})
+	return r.writeRPC(map[string]any{"jsonrpc": "2.0", "id": json.RawMessage(msg.ID), "result": map[string]any{"outcome": outcome}})
 }
 
 func cleanName(s string) (string, error) {
@@ -394,14 +488,22 @@ func loadConfig() (config, error) {
 	if err != nil {
 		return cfg, err
 	}
-	b, err := os.ReadFile(path)
+	file, err := os.Open(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return cfg, nil
 	}
 	if err != nil {
 		return cfg, err
 	}
-	if err := json.Unmarshal(b, &cfg); err != nil {
+	defer file.Close()
+	b, err := io.ReadAll(io.LimitReader(file, maxConfigBytes+1))
+	if err != nil {
+		return cfg, err
+	}
+	if len(b) > maxConfigBytes {
+		return cfg, fmt.Errorf("config exceeds %d bytes", maxConfigBytes)
+	}
+	if err := decodeJSON(b, &cfg); err != nil {
 		return cfg, err
 	}
 	if cfg.Profiles == nil {
@@ -422,6 +524,9 @@ func saveConfig(cfg config) error {
 	if err != nil {
 		return err
 	}
+	if len(b) > maxConfigBytes {
+		return fmt.Errorf("config exceeds %d bytes", maxConfigBytes)
+	}
 	tmp := path + ".tmp"
 	if err := os.WriteFile(tmp, b, 0o600); err != nil {
 		return err
@@ -434,9 +539,7 @@ func saveConfig(cfg config) error {
 
 func cancelProcess(cmd *exec.Cmd, stdin io.Closer) {
 	_ = stdin.Close()
-	if cmd.Process != nil {
-		_ = cmd.Process.Kill()
-	}
+	terminateProcessTree(cmd)
 	_ = cmd.Wait()
 }
 

@@ -1,10 +1,13 @@
 package main
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -31,6 +34,17 @@ func TestConfigureRoundTrip(t *testing.T) {
 	}
 }
 
+func TestConfigDecoderHasHardLimit(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("FLEET_PLUGIN_DATA_DIR", dir)
+	if err := os.WriteFile(filepath.Join(dir, "config.json"), bytes.Repeat([]byte{'x'}, maxConfigBytes+1), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadConfig(); err == nil || !strings.Contains(err.Error(), "config exceeds") {
+		t.Fatalf("oversized config error = %v", err)
+	}
+}
+
 func TestCleanName(t *testing.T) {
 	if got, err := cleanName(""); err != nil || got != "default" {
 		t.Fatalf("got %q %v", got, err)
@@ -42,9 +56,86 @@ func TestCleanName(t *testing.T) {
 
 func TestCaptureText(t *testing.T) {
 	r := &acpRun{}
-	r.captureUpdate(json.RawMessage(`{"sessionId":"s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"hello"}}}`))
+	if err := r.captureUpdate(json.RawMessage(`{"sessionId":"s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"hello"}}}`)); err != nil {
+		t.Fatal(err)
+	}
 	if r.text.String() != "hello" {
 		t.Fatalf("text=%q", r.text.String())
+	}
+}
+
+func TestCaptureUpdateRejectsOutputOverflow(t *testing.T) {
+	r := &acpRun{}
+	raw, err := json.Marshal(map[string]any{
+		"sessionId": "s",
+		"update": map[string]any{
+			"sessionUpdate": "agent_message_chunk",
+			"content":       map[string]any{"type": "text", "text": strings.Repeat("x", maxACPOutputBytes)},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.captureUpdate(raw); err == nil {
+		t.Fatal("oversized ACP output was accepted")
+	}
+	if len(r.updates) != 0 || r.text.Len() != 0 || r.bytes != 0 {
+		t.Fatalf("overflow mutated output: updates=%d text=%d bytes=%d", len(r.updates), r.text.Len(), r.bytes)
+	}
+}
+
+func TestCaptureUpdateRejectsTooManyFrames(t *testing.T) {
+	r := &acpRun{}
+	for i := 0; i < maxACPUpdates; i++ {
+		if err := r.captureUpdate(json.RawMessage(`{}`)); err != nil {
+			t.Fatalf("update %d: %v", i, err)
+		}
+	}
+	if err := r.captureUpdate(json.RawMessage(`{}`)); err == nil {
+		t.Fatal("update count overflow was accepted")
+	}
+}
+
+func TestACPFrameLimits(t *testing.T) {
+	oversized := append(bytes.Repeat([]byte{'x'}, maxACPFrameBytes+1), '\n')
+	r := &acpRun{reader: bufio.NewReaderSize(bytes.NewReader(oversized), maxACPFrameBytes+1)}
+	var message rpcMessage
+	if err := r.readRPC(&message); err == nil || !strings.Contains(err.Error(), "frame exceeds") {
+		t.Fatalf("oversized inbound frame error = %v", err)
+	}
+
+	var output bytes.Buffer
+	r = &acpRun{writer: &output}
+	if err := r.writeRPC(map[string]string{"value": strings.Repeat("x", maxACPFrameBytes)}); err == nil || !strings.Contains(err.Error(), "frame exceeds") {
+		t.Fatalf("oversized outbound frame error = %v", err)
+	}
+}
+
+func TestOneShotDecoderHasHardLimitAndSingleValue(t *testing.T) {
+	var req request
+	if err := decodeOneShot(bytes.NewReader(bytes.Repeat([]byte{'x'}, maxOneShotBytes+1)), &req); err == nil {
+		t.Fatal("oversized one-shot request was accepted")
+	}
+	if err := decodeOneShot(strings.NewReader(`{"action":"profiles","input":{}} {}`), &req); err == nil {
+		t.Fatal("multiple one-shot JSON values were accepted")
+	}
+}
+
+func TestManifestDeclaresLegacyTaskRuntime(t *testing.T) {
+	manifest := pluginManifest()
+	if manifest["schema_version"] != 1 || manifest["version"] != version || manifest["runtime"] != "task" {
+		t.Fatalf("manifest = %#v", manifest)
+	}
+	raw, err := os.ReadFile("fleet-plugin.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fileManifest map[string]any
+	if err := json.Unmarshal(raw, &fileManifest); err != nil {
+		t.Fatal(err)
+	}
+	if fileManifest["schema_version"] != float64(1) || fileManifest["version"] != version || fileManifest["runtime"] != "task" {
+		t.Fatalf("fleet-plugin.json = %#v", fileManifest)
 	}
 }
 
